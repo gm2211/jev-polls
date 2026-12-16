@@ -1,4 +1,4 @@
-commit=dbb68148492772ccc8c124bc6664726a6bf4eab6
+commit=62890f8179d7cde787b60e9e63473e8ee472e7ad
 sourcePath=packages
 mode=packages
 packages=chatgpt-local,commands,core,providers
