@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
 // Built output: the sources use NodeNext `.js` imports (see shared/ai-protocol/src/index.test.ts).
+import * as core from '../dist/index.js';
 import { createCredentialVault, createEffortStore, createModelCatalogCache, pickerModels, tokenNeedsRefresh } from '../dist/index.js';
 
 class MemoryStorage implements Storage {
@@ -137,8 +139,12 @@ test('Claude OAuth helpers: authorize URL, pasted code, token bodies and the str
   assert.equal(core.parseClaudePastedCode(' abc#STATE ', 'STATE'), 'abc');
   assert.equal(core.parseClaudePastedCode('abc', 'STATE'), 'abc');
   assert.equal(core.parseClaudePastedCode('abc#OTHER', 'STATE'), undefined);
-  assert.equal(core.parseClaudePastedCode('a b#STATE', 'STATE'), undefined);
+  assert.equal(core.parseClaudePastedCode('a b#STATE', 'STATE'), 'ab', 'stray spaces from copying are dropped');
   assert.equal(core.parseClaudePastedCode('', 'STATE'), undefined);
+  assert.equal(core.parseClaudePastedCode('ab\nc#STA\r\nTE', 'STATE'), 'abc');
+  assert.equal(core.parseClaudePastedCode('https://platform.claude.com/oauth/code/callback?code=abc&state=STATE', 'STATE'), 'abc');
+  assert.equal(core.parseClaudePastedCode('https://platform.claude.com/oauth/code/callback?code=abc&state=OTHER', 'STATE'), undefined);
+  assert.equal(core.parseClaudePastedCode('https://platform.claude.com/oauth/code/callback?state=STATE', 'STATE'), undefined);
   assert.equal(core.parseClaudePastedCode('x'.repeat(4097), 'STATE'), undefined);
 
   const verifier = 'v'.repeat(43), state = 's'.repeat(43);
@@ -207,4 +213,92 @@ test('createCredentialRefresher runs one refresh for parallel callers and never 
   await assert.rejects(waiting);
   await new Promise(resolve => setTimeout(resolve, 40));
   assert.equal(stored, 'v5');
+});
+
+const xaiVectors = JSON.parse(readFileSync(new URL('../conformance/xai-oauth.json', import.meta.url), 'utf8'));
+const decodedPairs = (body: string) => [...new URLSearchParams(body).entries()];
+
+test('xAI OAuth constants and headers match the conformance vectors', () => {
+  const c = xaiVectors.constants;
+  assert.equal(core.XAI_OAUTH_CLIENT_ID, c.clientId);
+  assert.equal(core.XAI_DEVICE_CODE_URL, c.deviceCodeUrl);
+  assert.equal(core.XAI_TOKEN_URL, c.tokenUrl);
+  assert.equal(core.XAI_OAUTH_SCOPE, c.scope);
+  assert.equal(core.XAI_DEVICE_CODE_GRANT, c.deviceCodeGrant);
+  assert.equal(core.XAI_REFRESH_WINDOW_MS, c.refreshWindowMs);
+  assert.equal(core.XAI_DEFAULT_LIFETIME_SECONDS, c.defaultLifetimeSeconds);
+  assert.equal(core.XAI_DEVICE_MAX_WAIT_SECONDS, c.deviceMaxWaitSeconds);
+  assert.equal(core.XAI_DEVICE_DEFAULT_EXPIRES_SECONDS, c.deviceDefaultExpiresSeconds);
+  assert.equal(core.XAI_SLOW_DOWN_SECONDS, c.slowDownSeconds);
+  assert.deepEqual({ ...core.XAI_FORM_HEADERS }, xaiVectors.headers);
+  assert.deepEqual(Object.keys(core.XAI_FORM_HEADERS).sort(), ['Accept', 'Content-Type']);
+  assert.deepEqual({ ...core.XAI_DEVICE_CODE_CONFIG }, {
+    deviceCodeUrl: c.deviceCodeUrl, tokenUrl: c.tokenUrl, clientId: c.clientId, scope: c.scope,
+  });
+});
+
+test('xAI request builders produce the conformance requests', () => {
+  assert.equal(xaiVectors.requests.length, 3);
+  for (const vector of xaiVectors.requests) {
+    assert.equal(core.xaiTokenUrl(vector.input), vector.url, vector.name);
+    assert.deepEqual(core.xaiTokenRequestFields(vector.input), vector.fields, vector.name);
+    assert.deepEqual(decodedPairs(core.xaiFormBody(vector.input)), decodedPairs(vector.body), vector.name);
+  }
+});
+
+test('xAI token responses parse per the conformance vectors', () => {
+  for (const vector of xaiVectors.tokenResponses) {
+    const got = core.parseXaiTokenResponse(vector.payload, { previousRefreshToken: vector.previousRefreshToken, now: xaiVectors.now });
+    assert.deepEqual(got ?? null, vector.expected, vector.name);
+  }
+});
+
+test('xAI device start responses parse per the conformance vectors', () => {
+  for (const vector of xaiVectors.deviceStart) {
+    assert.deepEqual(core.parseXaiDeviceStart(vector.payload, xaiVectors.now) ?? null, vector.expected, vector.name);
+  }
+});
+
+test('xAI poll errors and refresh failures classify per the conformance vectors', () => {
+  for (const vector of xaiVectors.pollErrors) {
+    assert.equal(core.classifyXaiPollError(vector.status, vector.body), vector.expected, JSON.stringify(vector.body));
+  }
+  for (const vector of xaiVectors.refreshFailures) {
+    assert.equal(core.classifyXaiRefreshFailure(vector.status), vector.expected, String(vector.status));
+  }
+});
+
+const modeVectors = JSON.parse(readFileSync(new URL('../conformance/credential-mode.json', import.meta.url), 'utf8'));
+const methodOf = (kind: string) => (kind === 'api-key' ? { kind, hint: 'k' } : kind === 'paste-token' ? { kind, hint: 't' } : { kind, handshakeViaSite: false });
+
+test('credential modes, defaults and parsing match the conformance vectors', () => {
+  assert.deepEqual(core.CREDENTIAL_MODES, modeVectors.modes);
+  assert.equal(core.DEFAULT_CREDENTIAL_MODE, modeVectors.default);
+  for (const { input, expect } of modeVectors.parse) assert.equal(core.parseCredentialMode(input), expect, String(input));
+  assert.equal(core.parseCredentialMode('bogus', 'subscription'), 'subscription');
+  for (const [kind, expected] of Object.entries(modeVectors.methodKinds)) assert.equal(core.credentialKind({ kind } as never), expected, kind);
+  for (const mode of modeVectors.modes) {
+    for (const kind of ['subscription', 'api-key']) {
+      assert.equal(core.allowsCredentialKind(mode, kind as never), modeVectors.allows[mode].includes(kind), `${mode}/${kind}`);
+    }
+  }
+});
+
+test('providers filter per credential mode as the conformance vectors say', () => {
+  const providers = modeVectors.providers.map((p: { id: string; signIn: string[] }) => ({ id: p.id, signIn: p.signIn.map(methodOf) }));
+  const before = JSON.stringify(providers);
+  for (const mode of modeVectors.modes) {
+    const got = core.providersForCredentialMode(providers, mode).map((p: { id: string; signIn: { kind: string }[] }) => ({ id: p.id, signIn: p.signIn.map(m => m.kind) }));
+    assert.deepEqual(got, modeVectors.expect[mode], mode);
+  }
+  assert.equal(JSON.stringify(providers), before, 'inputs are not changed');
+  assert.equal(core.providersForCredentialMode(providers, 'subscription-and-api-key')[0], providers[0], 'unfiltered providers are returned as-is');
+});
+
+test('assertCredentialAllowed refuses a key in subscription mode with fixed text', () => {
+  assert.doesNotThrow(() => core.assertCredentialAllowed('subscription-and-api-key', 'api-key'));
+  assert.doesNotThrow(() => core.assertCredentialAllowed('subscription', 'subscription'));
+  assert.throws(() => core.assertCredentialAllowed('subscription', 'api-key'), (error: unknown) =>
+    error instanceof core.CredentialModeError && error.kind === 'api-key' && error.message === 'API keys are turned off in this app.');
+  assert.throws(() => core.assertCredentialAllowed('api-key', 'subscription'), /Subscription sign-in is turned off/);
 });
